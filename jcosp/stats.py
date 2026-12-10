@@ -11,8 +11,15 @@ stay TOA-first throughout, exactly as quickbeam_column does in the Fortran.
 
 import jax.numpy as jnp
 
-from jcosp import surrogate
+from jcosp import config, surrogate
 from jcosp.constants import R_GROUND, R_UNDEF
+from jcosp.guarded import clamped_divide, guarded_log
+
+# Total overlap length (m) of a statistical-grid layer with the model layers
+# at and below which the layer's weighted mean is held constant in the
+# derivative: a micrometre of overlap carries no sample of the field. The
+# mean's sensitivity to the overlap goes as one over it.
+_OVERLAP_HOLD = 1e-6
 
 
 def hist1d(var, bins, weights=None, width: float = 0.0):
@@ -130,10 +137,16 @@ def change_vertical_grid(zfull, zhalf, y, newgrid_bot, newgrid_top,
     # are shared across the subcolumn axis.
     wt = jnp.sum(w, axis=1)                                    # (nglev, *b)
     num = jnp.einsum("kl...,lc...->kc...", w, yp)              # (nglev, ncol, *b)
-    r = jnp.where(wt[:, None] > 0.0, num / jnp.maximum(wt[:, None], 1e-30), 0.0)
+    r = jnp.where(wt[:, None] > 0.0,
+                  clamped_divide(num, wt[:, None], floor=1e-30,
+                                 hold=_OVERLAP_HOLD),
+                  0.0)
 
     if log_units:
-        r = jnp.where(r <= 0.0, R_UNDEF, 10.0 * jnp.log10(jnp.maximum(r, 1e-30)))
+        r = jnp.where(r <= 0.0, R_UNDEF,
+                      10.0 * guarded_log(r, floor=1e-30,
+                                         hold=config.REFLECTIVITY_HOLD,
+                                         base=10))
 
     # New levels whose top is at/below the surface (bottom interface of the
     # lowest model layer) are flagged as ground.

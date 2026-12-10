@@ -36,12 +36,23 @@ from jax import lax
 
 from jcosp import config, stats, surrogate
 from jcosp.constants import R_UNDEF
+from jcosp.guarded import (clamped_divide, guarded_log, guarded_sqrt,
+                           signed_divide)
 from jcosp.modis import optics
 
 # Two-stream parameters (modis_simulator.F90; beam = 2 is a compile-time
 # constant there, so only the diffuse-beam branch is ported).
 _XMU = 0.866
 _MIN_CONSERVATIVE_W0 = 0.9999999
+# gamma1**2 - gamma2**2 = 3 (1 - w0) (1 - w0 g) of the scaled layer. At and
+# below this the layer is conservative to 3e-13 in w0, six orders closer to 1
+# than the _MIN_CONSERVATIVE_W0 test that selects the conservative solution,
+# and the root's derivative (infinite at 0) is held.
+_ROOT_ARGUMENT_HOLD = 1e-12
+# Difference of the predicted 3.7-um reflectance between neighbouring trial
+# radii at and below which the size interpolation's slope is held: 1e-8 is
+# below the float32 resolution of a reflectance of order 0.1.
+_REFLECTANCE_STEP_HOLD = 1e-8
 
 
 def trial_tables(dtype=jnp.float64):
@@ -73,10 +84,11 @@ def _delta_eddington(tau_in, g_in, w0_in):
     g = (g_in - f) / (1.0 - f)
     gamma1 = (7.0 - w0 * (4.0 + 3.0 * g)) / 4.0
     gamma2 = -(1.0 - w0 * (4.0 - 3.0 * g)) / 4.0
-    # Clamp under the sqrt: at conservative scattering gamma1 == -gamma2 and
-    # the product vanishes, which is fine for the value (the conservative
-    # branch is selected by `where`) but would poison the gradient.
-    rk = jnp.sqrt(jnp.maximum(gamma1**2 - gamma2**2, 1e-30))
+    # At conservative scattering gamma1 == -gamma2 and the product vanishes:
+    # the value is floored (the conservative branch is selected by `where`)
+    # and the root's infinite slope there is held.
+    rk = guarded_sqrt(gamma1**2 - gamma2**2, floor=1e-30,
+                      hold=_ROOT_ARGUMENT_HOLD)
     # -r5/r4 in the Fortran; the common (1 - (rk xmu)^2) factor cancels.
     beta = -(rk - gamma1) / (rk + gamma1)
     return tau, gamma1, gamma2, rk, beta
@@ -165,10 +177,12 @@ def cloud_top_pressure(tau, pressure_half, tau_limit):
         active = tot_tau < tau_limit           # Fortran exits at >= tau_limit
         over = tot_tau + inc > tau_limit
         dx = tau_limit - tot_tau
-        # `over & active` implies inc > dx >= 0; the clamp only hardens the
-        # gradient of the masked-out side.
-        inc_safe = jnp.maximum(inc, 1e-30)
-        prod_partial = p_lo * dx + (p_hi - p_lo) * dx**2 / (2.0 * inc_safe)
+        # `over & active` implies inc > dx >= 0; the floor and the hold only
+        # harden the gradient of the masked-out side (a clear layer has
+        # inc == 0), and of a layer too thin to hold the limit crossing.
+        prod_partial = p_lo * dx + clamped_divide(
+            (p_hi - p_lo) * dx**2, 2.0 * inc, floor=2e-30,
+            hold=2.0 * config.OPTICAL_DEPTH_HOLD)
         prod_full = inc * (p_hi + p_lo) / 2.0
         new_tau = jnp.where(active,
                             jnp.where(over, tot_tau + dx, tot_tau + inc),
@@ -183,7 +197,8 @@ def cloud_top_pressure(tau, pressure_half, tau_limit):
     init = (jnp.zeros(shape, tau.dtype), jnp.zeros(shape, tau.dtype))
     (tot_tau, tot_prod), _ = lax.scan(step, init, xs)
     return jnp.where(tot_tau > 0.0,
-                     tot_prod / jnp.maximum(tot_tau, 1e-30), 0.0)
+                     clamped_divide(tot_prod, tot_tau, floor=1e-30,
+                                    hold=config.OPTICAL_DEPTH_HOLD), 0.0)
 
 
 def weight_by_extinction(tau, f, tau_limit):
@@ -206,7 +221,8 @@ def weight_by_extinction(tau, f, tau_limit):
     init = (jnp.zeros(shape, tau.dtype), jnp.zeros(shape, tau.dtype))
     (tot_tau, tot_prod), _ = lax.scan(step, init, (tau, f))
     return jnp.where(tot_tau > 0.0,
-                     tot_prod / jnp.maximum(tot_tau, 1e-30), 0.0)
+                     clamped_divide(tot_prod, tot_tau, floor=1e-30,
+                                    hold=config.OPTICAL_DEPTH_HOLD), 0.0)
 
 
 def interpolate_to_min(x, y, yobs):
@@ -243,7 +259,8 @@ def interpolate_to_min(x, y, yobs):
     x_lo = jnp.take(x, lower)
     x_hi = jnp.take(x, upper)
     den = jnp.where(d_hi != d_lo, d_hi - d_lo, 1.0)
-    val = x_hi - d_hi * (x_hi - x_lo) / den
+    val = x_hi - signed_divide(d_hi * (x_hi - x_lo), den,
+                               hold=_REFLECTANCE_STEP_HOLD)
     return jnp.where(bracket, val, config.MODIS_RE_FILL)
 
 
@@ -448,7 +465,8 @@ def modis_column(phase, ctp, tau, size, retrievals: ModisRetrievals = None,
     # log10(|tau|): only selected cells (tau >= 0.3) contribute; the clamp
     # keeps the others (tau = R_UNDEF, |.| huge but finite; or 0) out of
     # the gradient graph's singular range.
-    logtau = jnp.log10(jnp.maximum(jnp.abs(tau), 1e-30))
+    logtau = guarded_log(jnp.abs(tau), floor=1e-30,
+                         hold=config.OPTICAL_DEPTH_HOLD, base=10)
     lwp_cells = config.MODIS_LWP_CONVERSION * size_w * tau
     iwp_cells = (config.MODIS_LWP_CONVERSION * config.MODIS_ICE_DENSITY
                  * size_i * tau)

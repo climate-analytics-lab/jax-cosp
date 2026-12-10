@@ -49,6 +49,21 @@ from jax import lax
 
 from jcosp import config, stats, surrogate
 from jcosp.constants import R_UNDEF
+from jcosp.guarded import clamped_divide, signed_divide
+
+# Normalized 10.5-um radiance (of order 1e-3..1e-2 at atmospheric
+# temperatures) difference at and below which the transmission quotient is
+# held constant in the derivative: 1e-8 is a brightness-temperature
+# difference of about 1e-5 K.
+_RADIANCE_HOLD = 1e-8
+# Cloud infrared emissivity at and below which the flux quotient is held:
+# the emissivity of the smallest optical depth the retrieval acts on,
+# ISCCP_TAUCHK / 2.13, is 4.7e-8.
+_EMISSIVITY_HOLD = 1e-8
+# Temperature difference (K) across a layer at and below which the
+# interpolation weight of the cloud-top level match is held constant: the
+# layer is isothermal to a millikelvin.
+_TEMPERATURE_STEP_HOLD = 1e-3
 
 
 def _planck_rad(t):
@@ -220,7 +235,9 @@ def isccp_subcolumn(dtau, dem, frac_out, skt, emsfc_lw, qv, at, pfull, phalf,
         # cloud. tau_vis/tau_IR = 2.13 (ice); 2.56 for warm (Tb > 260 K,
         # liquid) clouds. Rossow et al. (1996), pp. 85-87.
         btcmin = _planck_rad(attrop - 5.0)
-        transmax = (fluxtop - btcmin[None]) / (fluxtop_clrsky - btcmin)[None]
+        transmax = signed_divide(fluxtop - btcmin[None],
+                                 (fluxtop_clrsky - btcmin)[None],
+                                 hold=_RADIANCE_HOLD)
         tauir = tau / 2.13
         taumin = -jnp.log(jnp.clip(transmax, 0.001, 0.9999999))
 
@@ -231,10 +248,12 @@ def isccp_subcolumn(dtau, dem, frac_out, skt, emsfc_lw, qv, at, pfull, phalf,
             for _ in range(2):
                 emcld = 1.0 - jnp.exp(-tauir)
                 ft = fluxtopinit - (1.0 - emcld) * fluxtop_clrsky[None]
-                # The clamps only harden the gradients of the masked-out
-                # side: under `cond`, tau > tauchk implies emcld > 0 and
-                # ft >= 1e-6 by the Fortran's own max().
-                ft = jnp.maximum(1.0e-6, ft / jnp.maximum(emcld, 1e-30))
+                # The floor and the hold only harden the gradients of the
+                # masked-out side: under `cond`, tau > tauchk implies
+                # emcld > 0 and ft >= 1e-6 by the Fortran's own max().
+                ft = jnp.maximum(1.0e-6,
+                                 clamped_divide(ft, emcld, floor=1e-30,
+                                                hold=_EMISSIVITY_HOLD))
                 tb_cycle = _planck_tb(ft)
                 fluxtop = jnp.where(cond, ft, fluxtop)
                 tauir = jnp.where(cond & (tb_cycle > 260.0),
@@ -273,9 +292,15 @@ def isccp_subcolumn(dtau, dem, frac_out, skt, emsfc_lw, qv, at, pfull, phalf,
         logp1 = jnp.log(p_k1)
         logp2 = jnp.log(p_k2)
         # tauchk doubles as the temperature-difference floor (Fortran quirk).
-        atd = jnp.maximum(tauchk, jnp.abs(at_k2 - at_k1))
-        logp = logp1 + (logp2 - logp1) * jnp.abs(tb - at_k1) / atd
-        ptop_match = jnp.exp(logp)
+        logp = logp1 + clamped_divide(
+            (logp2 - logp1) * jnp.abs(tb - at_k1),
+            jnp.abs(at_k2 - at_k1), floor=tauchk,
+            hold=_TEMPERATURE_STEP_HOLD)
+        # Where no level brackets tb the interpolation ratio is not bounded by
+        # one (k1 defaults to the top level), and exp of it overflows float32
+        # on a branch the selection below discards; its derivative would meet
+        # the discarding zero as nan. Those cells interpolate nowhere.
+        ptop_match = jnp.exp(jnp.where(any_match, logp, logp1))
         lev_match = jnp.where(
             jnp.abs(p_k1 - ptop_match) < jnp.abs(p_k2 - ptop_match), k1, k2)
 

@@ -465,3 +465,17 @@ NUM_ISCCP_TAU_BINS = NUM_MODIS_TAU_BINS
 ISCCP_HIST_TAU = MODIS_HIST_TAU
 NUM_ISCCP_PRES_BINS = NUM_MODIS_PRES_BINS
 ISCCP_HIST_PRES = MODIS_HIST_PRES / 100.0
+
+
+# ---------------------------------------------------------------------------
+# Derivative holds (see jcosp.guarded)
+# ---------------------------------------------------------------------------
+# Optical depth (layer, subcolumn or column) at and below which a ratio that
+# has it as its reservoir (a phase share, a single-scattering albedo, a mean
+# over the optical depth passed) is held constant in the derivative. 1e-8 is
+# a tenth of ISCCP's own cloud-detection limit ISCCP_TAUCHK (1e-7) and seven
+# orders under the 0.3 at which MODIS and ISCCP call a column cloudy.
+OPTICAL_DEPTH_HOLD = 1e-8
+# Radar reflectivity factor (mm6 m-3) at and below which the logarithm that
+# turns it into dBZe is held: -100 dBZe, 70 dB under the -30 dBZe echo limit.
+REFLECTIVITY_HOLD = 1e-10

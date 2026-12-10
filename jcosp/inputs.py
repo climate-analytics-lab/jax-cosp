@@ -21,9 +21,27 @@ hydrometeor class is the last axis of stacked outputs.
 from typing import NamedTuple
 
 import jax.numpy as jnp
+from jax import lax
 
 from jcosp import config, surrogate
 from jcosp.constants import RD_PRECIP
+from jcosp.guarded import clamped_divide
+
+# In-precip flux (kg m-2 s-1) at and below which a precipitation class is
+# empty for the derivative: the mixing ratio and effective radius its PSD
+# assigns to it are held constant. The PSD slope parameter goes as
+# flux**(1/delta) and the radius as its inverse, so their derivatives grow
+# without bound as the flux vanishes, and they have no bearing on any output
+# there. 1e-10 kg m-2 s-1 (9e-6 mm day-1) gives the 94 GHz radar an in-precip
+# mixing ratio of 1e-10..3e-10 kg/kg per class, at most -74 dBZe, 44 dB under
+# the -30 dBZe echo limit the simulators use to call a volume detected.
+PRECIP_FLUX_HOLD = 1e-10
+
+# In-precip mixing ratio (kg/kg) at and below which the frozen share of
+# precipitation is empty for the derivative. 1e-12 kg/kg of any hydrometeor
+# class is at most -94 dBZe at 94 GHz, 64 dB under the -30 dBZe echo limit:
+# nothing reads the phase of a reservoir that small.
+PRECIP_MIXING_RATIO_HOLD = 1e-12
 
 
 def precip_mxratio(pressure, temperature, prec_frac, prec_type,
@@ -56,19 +74,27 @@ def precip_mxratio(pressure, temperature, prec_frac, prec_type,
     rho = (pressure / (RD_PRECIP * temperature))[:, None]
     flux_b = flux[:, None]
 
-    # Clamp the flux inside the masked branch: hydrometeor-free cells are
-    # excluded by `in_precip` but a hard zero would put 0**x and 1/0 in the
-    # gradient graph. Flux-free cells take 1 rather than the clamp: with
-    # 1e-30 the slope parameter below overflows float32, and the masked
-    # branch then returns NaN to every derivative that reaches the flux
-    # (0 * inf), whatever is differentiated.
-    flux_safe = jnp.where(flux_b != 0.0, jnp.maximum(flux_b, 1e-30), 1.0)
-    mxratio = (flux_safe * (rho / rho0) ** g_x * sigma) ** one_over_xip1 / rho
-    mxratio = jnp.where(in_precip & (flux_b > 0.0), mxratio, 0.0)
+    def psd(flux_safe, rho):
+        mxratio = (flux_safe * (rho / rho0) ** g_x * sigma) ** one_over_xip1 / rho
+        lambda_x = (a_x * c_x * (rho0 / rho) ** g_x * n_ax * gamma1
+                    / flux_safe) ** (1.0 / delta)
+        return mxratio, gamma_4_3_2 / lambda_x
 
-    lambda_x = (a_x * c_x * (rho0 / rho) ** g_x * n_ax * gamma1
-                / flux_safe) ** (1.0 / delta)
-    reff = jnp.where(in_precip & (flux_b != 0.0), gamma_4_3_2 / lambda_x, 0.0)
+    # Flux-free cells take 1 rather than the clamp: with 1e-30 the slope
+    # parameter below overflows float32. A flux at or below the hold is empty
+    # for the derivative: the PSD is evaluated twice, on the live flux where
+    # it exceeds the hold (a benign flux of 1 elsewhere) and on stopped
+    # copies of the value's own arguments elsewhere, so neither differentiated
+    # branch has the PSD's 1/flux**(1/delta) slope at a vanishing flux. The
+    # value is the single expression on the clamped flux everywhere.
+    live = flux_b > PRECIP_FLUX_HOLD
+    flux_safe = jnp.where(flux_b != 0.0, jnp.maximum(flux_b, 1e-30), 1.0)
+    mx_live, reff_live = psd(jnp.where(live, flux_b, 1.0), rho)
+    mx_held, reff_held = psd(lax.stop_gradient(flux_safe), lax.stop_gradient(rho))
+    mxratio = jnp.where(live, mx_live, mx_held)
+    reff_psd = jnp.where(live, reff_live, reff_held)
+    mxratio = jnp.where(in_precip & (flux_b > 0.0), mxratio, 0.0)
+    reff = jnp.where(in_precip & (flux_b != 0.0), reff_psd, 0.0)
     if reff_in is not None:
         reff = jnp.where(reff_in > 0.0, reff_in, reff)
     return mxratio, reff
@@ -192,8 +218,11 @@ def distribute_hydrometeors(frac_out, prec_frac, pressure, temperature,
     # Frozen fraction of precipitation in each volume (driver, cloudsat block).
     frozen = (mr[config.I_LSSNOW] + mr[config.I_CVSNOW] + mr[config.I_LSGRPL])
     total = frozen + mr[config.I_LSRAIN] + mr[config.I_CVRAIN]
-    frac_precip_ice = jnp.where(total > 0.0,
-                                frozen / jnp.maximum(total, 1e-30), 0.0)
+    frac_precip_ice = jnp.where(
+        total > 0.0,
+        clamped_divide(frozen, total, floor=1e-30,
+                       hold=PRECIP_MIXING_RATIO_HOLD),
+        0.0)
 
     return SubcolumnHydrometeors(mr_hydro=mr_hydro, reff=reff_out,
                                  frac_precip_ice=frac_precip_ice)

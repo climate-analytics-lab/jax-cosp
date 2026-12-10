@@ -23,6 +23,17 @@ from typing import NamedTuple
 import jax.numpy as jnp
 
 from jcosp import config
+from jcosp.guarded import clamped_divide
+
+# Particle radius (m) at and below which a water content per unit radius is
+# held constant in the derivative: 0.1 um is under any cloud particle and a
+# factor 40 under the smallest radius the MODIS retrieval tables carry
+# (MODIS_RE_WATER_MIN).
+_RADIUS_HOLD = 1e-7
+# Water content per unit radius (kg kg-1 m-1) at and below which the liquid
+# share of the two phases is held: 1e-7 is a condensate of 1e-12 kg/kg at a
+# 10 um radius.
+_CONTENT_PER_RADIUS_HOLD = 1e-7
 
 
 def simulator_optics(frac_out, var_strat, var_conv):
@@ -51,14 +62,18 @@ def optics_partition(cloud_water, cloud_ice, water_size, ice_size, tau):
     In the geometric-optics limit tau is proportional to (water path)/re, so
     the liquid fraction is (W_liq/re_liq) / (W_liq/re_liq + W_ice/(0.93 re_ice)).
     """
-    # Clamp the sizes and the denominator inside the mixed-phase branch:
-    # cells without both phases are masked out by the where-tree, but hard
-    # zeros would put 1/0 and 0/0 into the gradient graph.
-    ws = jnp.maximum(water_size, 1e-30)
-    ice_s = jnp.maximum(ice_size, 1e-30)
-    wl = cloud_water / ws
-    wi = cloud_ice / (config.MODIS_ICE_DENSITY * ice_s)
-    frac_liq_mixed = wl / jnp.maximum(wl + wi, 1e-30)
+    # The sizes and the denominator are floored inside the mixed-phase
+    # branch: cells without both phases are masked out by the where-tree, but
+    # hard zeros would put 1/0 and 0/0 into the gradient graph. Below the
+    # holds the ratios are intensive properties of an empty reservoir and
+    # their derivative is held (jcosp.guarded).
+    wl = clamped_divide(cloud_water, water_size, floor=1e-30,
+                        hold=_RADIUS_HOLD)
+    wi = clamped_divide(cloud_ice, config.MODIS_ICE_DENSITY * ice_size,
+                        floor=config.MODIS_ICE_DENSITY * 1e-30,
+                        hold=config.MODIS_ICE_DENSITY * _RADIUS_HOLD)
+    frac_liq_mixed = clamped_divide(wl, wl + wi, floor=1e-30,
+                                    hold=_CONTENT_PER_RADIUS_HOLD)
     frac_liq = jnp.where(cloud_ice <= 0.0, 1.0,
                          jnp.where(cloud_water <= 0.0, 0.0, frac_liq_mixed))
     tau_liq = frac_liq * tau
@@ -122,16 +137,21 @@ def modis_optics(tau_liq, size_liq, tau_ice, size_ice):
 
     tau = tau_liq + tau_ice
     cloudy = tau > 0.0
-    # Clamp the denominators inside the masked branch (tau == 0 cells are
-    # zeroed by the where); w0 > 0 whenever tau > 0 because both fits are
-    # positive over their clamped ranges.
-    tau_safe = jnp.maximum(tau, 1e-30)
+    # The denominators are floored inside the masked branch (tau == 0 cells
+    # are zeroed by the where); w0 > 0 whenever tau > 0 because both fits are
+    # positive over their clamped ranges. The averages are intensive
+    # properties of the optical depth: held below OPTICAL_DEPTH_HOLD.
+    hold = config.OPTICAL_DEPTH_HOLD
     w0 = jnp.where(cloudy,
-                   (tau_liq * water_w0 + tau_ice * ice_w0) / tau_safe, 0.0)
+                   clamped_divide(tau_liq * water_w0 + tau_ice * ice_w0, tau,
+                                  floor=1e-30, hold=hold), 0.0)
     g = jnp.where(cloudy,
-                  (tau_liq * water_g * water_w0 + tau_ice * ice_g * ice_w0)
-                  / jnp.maximum(w0 * tau, 1e-30), 0.0)
-    frac_liq = jnp.where(cloudy, tau_liq / tau_safe, 0.0)
+                  clamped_divide(
+                      tau_liq * water_g * water_w0 + tau_ice * ice_g * ice_w0,
+                      w0 * tau, floor=1e-30, hold=hold), 0.0)
+    frac_liq = jnp.where(cloudy,
+                         clamped_divide(tau_liq, tau, floor=1e-30, hold=hold),
+                         0.0)
     return frac_liq, g, w0
 
 
