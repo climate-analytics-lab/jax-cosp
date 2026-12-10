@@ -31,6 +31,13 @@ import jax.numpy as jnp
 
 from jcosp import config, stats, surrogate
 from jcosp.constants import R_GROUND, R_UNDEF
+from jcosp.guarded import masked_divide, signed_divide
+
+# Molecular attenuated backscatter (m-1 sr-1) at and below which the scattering
+# ratio's denominator is empty for the derivative. The molecular coefficient
+# is 1.6e-6 at 1000 hPa and 5e-9 at 40 km, the top of the statistical grid
+# (cmol p / (k T)); 1e-14 is five orders below the latter.
+_MOLECULAR_BACKSCATTER_HOLD = 1e-14
 
 
 def scattering_ratio(pnorm, betamol):
@@ -44,7 +51,10 @@ def scattering_ratio(pnorm, betamol):
     xmax = float(config.CALIPSO_HIST_BSCT.max())
     betamol_b = betamol[:, None]
     ok = (pnorm < xmax) & (betamol_b < xmax) & (betamol_b > 0.0)
-    return jnp.where(ok, pnorm / jnp.where(ok, betamol_b, 1.0), R_UNDEF)
+    return jnp.where(
+        ok,
+        masked_divide(pnorm, betamol_b, hold=_MOLECULAR_BACKSCATTER_HOLD),
+        R_UNDEF)
 
 
 def cfad_sr(sr, weights=None, width: float = 0.0):
@@ -342,7 +352,9 @@ def lidar_only_cloud(beta_tot, beta_mol, dbze, weights=None,
     # the Fortran (no flags trigger); we use the equally inert value 1.
     denom_ok = beta_mol[:, None] != 0.0
     sc_ratio = jnp.where(denom_ok,
-                         beta_tot / jnp.where(denom_ok, beta_mol[:, None], 1.0),
+                         signed_divide(
+                             beta_tot, jnp.where(denom_ok, beta_mol[:, None], 1.0),
+                             hold=_MOLECULAR_BACKSCATTER_HOLD),
                          1.0)
     one = jnp.ones((), dtype) if weights is None else weights
     w_sr = smoothing.scattering_ratio

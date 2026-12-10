@@ -41,6 +41,13 @@ import jax.numpy as jnp
 
 from jcosp import config, stats, surrogate
 from jcosp.constants import R_GROUND, R_UNDEF, TMELT
+from jcosp.guarded import clamped_divide
+
+# Geometric thickness (m) of a cloud at and below which the height ratio of
+# the ICOD profile is held constant in the derivative: a cloud thinner than a
+# metre is a single level for the profile (a layer is tens of metres at the
+# least).
+_CLOUD_THICKNESS_HOLD = 1.0
 
 
 class WarmRainDiagnostics(NamedTuple):
@@ -179,7 +186,8 @@ def diag_warmrain(temperature, zlev, lwp, liqcot, liqreff,
     # the levels outside the cloud finite (above a single-level cloud it is
     # ~1e33 and its 5/3 power overflows float32), which a derivative
     # through the unused cells needs.
-    ratio = jnp.clip((z_b - z_btm[None]) / jnp.maximum(cgt[None], 1e-30),
+    ratio = jnp.clip(clamped_divide(z_b - z_btm[None], cgt[None], floor=1e-30,
+                                    hold=_CLOUD_THICKNESS_HOLD),
                      0.0, 1.0)
     liqcot_b = jnp.asarray(liqcot, dtype)[None, None]
     prof = liqcot_b * (1.0 - ratio ** (5.0 / 3.0))

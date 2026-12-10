@@ -15,6 +15,7 @@ import jax.numpy as jnp
 
 from jcosp import config, stats, surrogate
 from jcosp.constants import R_UNDEF
+from jcosp.guarded import guarded_log
 
 
 def _attenuation_to_volume(kr_vol, hgt_km, weight: float, two_start: bool):
@@ -84,8 +85,11 @@ def quickbeam_subcolumn(z_vol, kr_vol, g_vol, hgt_km,
             flip(g_vol), flip(hgt_km), 0.5, two_start=False))
 
     valid = z_vol > 0.0
-    ze_non = jnp.where(valid,
-                       10.0 * jnp.log10(jnp.maximum(z_vol, 1e-30)), R_UNDEF)
+    ze_non = jnp.where(
+        valid,
+        10.0 * guarded_log(z_vol, floor=1e-30, hold=config.REFLECTIVITY_HOLD,
+                           base=10),
+        R_UNDEF)
     dbze = jnp.where(valid, ze_non - a_to_vol - g_to_vol, R_UNDEF)
     return dbze, ze_non
 

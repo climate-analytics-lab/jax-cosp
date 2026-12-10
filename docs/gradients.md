@@ -200,6 +200,30 @@ gradient of any MODIS output with respect to a precipitation flux NaN; the
 inverse albedo fit at cloud-free points (`isccp_column`); and the CFODD
 optical-depth profile above a single-level cloud.
 
+### Empty reservoirs: held derivatives
+
+A quotient, root, power or logarithm of a quantity that is *nearly* empty
+(a precipitation flux of 1e-28 kg m-2 s-1, a condensate of 1e-30 kg/kg, an
+optical depth of 1e-12) has a derivative proportional to one over that
+quantity. It is real, it bears on no output (every output weights the
+quantity), and in float32 it overflows a few operations later. The
+particle-size slope parameter, the frozen share of precipitation, the phase
+partition of the optical depth, the regridded reflectivity in dBZ, the
+molecular-normalised scattering ratio and the ISCCP flux and
+temperature-interpolation quotients all take this form. `jcosp.guarded`
+holds the derivative of each constant at and below a physical threshold,
+named next to the site and chosen far under what the simulator can detect
+(`inputs.PRECIP_FLUX_HOLD` 1e-10 kg m-2 s-1, `inputs.PRECIP_MIXING_RATIO_HOLD`
+1e-12 kg/kg, `config.OPTICAL_DEPTH_HOLD` 1e-8, `config.REFLECTIVITY_HOLD`
+1e-10 mm6 m-3), and keeps the value exactly what the plain floored or masked
+expression returns. Above the threshold the derivative is the true one.
+Quotients are differentiated as `(dx - q dy) / y` rather than through
+`y**-2`, which jax before 0.12.1 evaluates and which is already `inf` in
+float32 for `|y| < 1.08e-19`. `jcosp/derivatives_test.py` runs the
+all-ones tangent and cotangent at 0, 1e-38, 1e-30, 1e-25, the threshold and
+an ordinary value for each function, and compares each value with the plain
+expression.
+
 ## For optimisers
 
 First-order methods are unaffected in practice: they need a direction that

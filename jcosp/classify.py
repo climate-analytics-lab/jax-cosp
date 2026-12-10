@@ -26,6 +26,11 @@ from typing import NamedTuple
 import jax.numpy as jnp
 
 from jcosp import config, surrogate
+from jcosp.guarded import clamped_divide
+
+# Occurrence fraction (of the subcolumns) below which the warm-rain fraction's
+# denominator is empty for the derivative.
+_OCCURRENCE_HOLD = 1e-6
 
 
 class WarmRainFlags(NamedTuple):
@@ -153,4 +158,9 @@ def warm_rain_fraction(flags: WarmRainFlags, include_drizzle: bool = False):
         warm = warm + flags.warm_drizzle
         cold = cold + flags.cold_drizzle
     total = warm + cold
-    return jnp.where(total > 0, warm / jnp.maximum(total, 1e-30), jnp.nan)
+    # ``total`` is a sum of occurrence fractions, multiples of one over the
+    # subcolumn count: a millionth of a subcolumn's worth is empty.
+    return jnp.where(
+        total > 0,
+        clamped_divide(warm, total, floor=1e-30, hold=_OCCURRENCE_HOLD),
+        jnp.nan)

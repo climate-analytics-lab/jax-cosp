@@ -25,6 +25,11 @@ from typing import NamedTuple
 import jax.numpy as jnp
 
 from jcosp import config
+from jcosp.guarded import clamped_divide
+
+# Effective radius (m) at and below which the extinction per unit condensate
+# is held constant in the derivative: 0.1 um is under any cloud particle.
+_RADIUS_HOLD = 1e-7
 
 
 class LidarOptics(NamedTuple):
@@ -125,12 +130,12 @@ def lidar_optics(q_lsliq, q_lsice, q_cvliq, q_cvice,
     # TOA-integrated particle optical depth (with the multiple-scattering
     # factor rdiffm), per class. Insert the subcolumn axis after the level.
     rad_b = rad[:, :, None]                                     # (4, nlev, 1, *b)
-    rad_safe = jnp.maximum(rad_b, 1e-30)
     rho_part_b = rho_part.reshape((-1,) + (1,) * (q.ndim - 1))
     alpha_part = jnp.where(
         rad_b > 0.0,
-        0.75 * config.LIDAR_QSCAT * rhoair[None, :, None] * q
-        / (rho_part_b * rad_safe),
+        clamped_divide(0.75 * config.LIDAR_QSCAT * rhoair[None, :, None] * q,
+                       rho_part_b * rad_b, floor=rho_part_b * 1e-30,
+                       hold=rho_part_b * _RADIUS_HOLD),
         0.0)                                                    # (4, nlev, ncol, *b)
     tau_part = jnp.cumsum(rdiffm * alpha_part * dz[None, :, None], axis=1)
 
